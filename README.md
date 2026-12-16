@@ -58,6 +58,11 @@ python -m pytest tests/ -q
 
 검증 항목: ISBN 일치 시 빈 항목만 갱신, ISBN 미확인 시 후보만 표시,
 API 실패 시 기존 값 보존, 원본 파일 해시 불변, 중복 방지.
+실기 검증 범위(책 추가 → 실 API 조회 → 후보 메뉴 → 표지 적용/보존 →
+원본 SHA-256)는 합성 표본 회귀 시험
+`tests/test_device_regression.py`로 재구성했고, 수동 재현 절차는
+[docs/REPRODUCTION.md](docs/REPRODUCTION.md)에 있습니다. 실 API 시험은
+키를 환경변수로 줄 때만 실행되고 기본은 skip입니다.
 
 ## 한계
 
