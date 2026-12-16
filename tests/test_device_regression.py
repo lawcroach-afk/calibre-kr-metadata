@@ -11,9 +11,11 @@ apply/preserve -> original SHA-256 unchanged) in a reusable form:
   through the environment (or a JSON config file pointed to by an
   environment variable); otherwise they are skipped.
 
-Run with either:
+Full verification (all tests):
     python -m pytest tests/ -q
-    python -m unittest discover -s tests -v
+`unittest discover` only collects the unittest-style classes in this
+file, not the pytest-style tests in test_core.py, so it is not a
+substitute for the full run.
 
 Live run (keys never committed, never printed):
     CALIBRE_KR_LIVE=1 DATA4LIBRARY_API_KEY=... NANET_API_KEY=... \
@@ -24,12 +26,14 @@ Live run (keys never committed, never printed):
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
 import urllib.parse
 import urllib.request
 import zipfile
+import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "plugin"))
 from core import (Candidate, JobTracker, normalize_isbn,  # noqa: E402
@@ -83,20 +87,35 @@ NANET_RECODE_XML = """<response><result><total>2</total></result>
 
 
 # ------------------------------------------------------- synthetic samples
-def make_epub(path, isbn_text=ISBN_WITH_ADDITION):
-    """Minimal valid EPUB carrying the fixture metadata in its OPF."""
+def make_epub(path, isbn_text=ISBN):
+    """Minimal valid EPUB carrying the fixture metadata in its OPF.
+
+    The ISBN goes in as a plain dc:identifier with opf:scheme="ISBN"
+    (the form Calibre's EPUB reader recognises); an urn:isbn: value
+    with hyphens/부가기호 reads back as an empty ISBN in Calibre 9.20.
+    Pass isbn_text="" for a no-ISBN sample.
+    """
+    identifier = ""
+    if isbn_text:
+        identifier = ('<dc:identifier id="bookid" opf:scheme="ISBN">'
+                      "%s</dc:identifier>" % isbn_text)
     opf = """<?xml version="1.0" encoding="UTF-8"?>
-<package xmlns="http://www.idpf.org/2007/opf" version="3.0"
+<package xmlns="http://www.idpf.org/2007/opf"
+         xmlns:opf="http://www.idpf.org/2007/opf" version="3.0"
          unique-identifier="bookid">
-  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <dc:identifier id="bookid">urn:isbn:{isbn}</dc:identifier>
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"
+            xmlns:opf="http://www.idpf.org/2007/opf">
+    {identifier}
     <dc:title>{title}</dc:title>
-    <dc:creator>{author}</dc:creator>
+    <dc:creator opf:role="aut">{author}</dc:creator>
+    <dc:publisher>{publisher}</dc:publisher>
+    <dc:date>{year}-01-01</dc:date>
     <dc:language>ko</dc:language>
   </metadata>
   <manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
   <spine><itemref idref="c1"/></spine>
-</package>""".format(isbn=isbn_text, title=TITLE, author=AUTHOR)
+</package>""".format(identifier=identifier, title=TITLE, author=AUTHOR,
+                     publisher=PUBLISHER, year=YEAR)
     container = """<?xml version="1.0"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
   <rootfiles><rootfile full-path="OEBPS/content.opf"
@@ -113,6 +132,43 @@ def make_epub(path, isbn_text=ISBN_WITH_ADDITION):
     return path
 
 
+def read_epub_metadata(path):
+    """Parse the sample OPF the way a reader would (self-check)."""
+    with zipfile.ZipFile(path) as z:
+        root = ET.fromstring(z.read("OEBPS/content.opf"))
+    ns = {"dc": "http://purl.org/dc/elements/1.1/",
+          "opf": "http://www.idpf.org/2007/opf"}
+    ident = root.find(".//dc:identifier", ns)
+    return {
+        "isbn": (ident.text or "").strip() if ident is not None else "",
+        "isbn_scheme": ident.get("{%s}scheme" % ns["opf"])
+        if ident is not None else None,
+        "title": root.findtext(".//dc:title", "", ns).strip(),
+        "author": root.findtext(".//dc:creator", "", ns).strip(),
+        "publisher": root.findtext(".//dc:publisher", "", ns).strip(),
+    }
+
+
+def pdf_text_hex(text):
+    """PDF text string as UTF-16BE with BOM, hex-encoded.
+
+    Raw UTF-8 bytes in a literal string are not valid PDFDocEncoding,
+    so Korean title/author read back garbled in Calibre 9.20.
+    """
+    return (b"\xfe\xff" + text.encode("utf-16-be")).hex().upper()
+
+
+def read_pdf_info(path):
+    """Decode Title/Author from the sample PDF info dict (self-check)."""
+    data = open(path, "rb").read()
+    out = {}
+    for key in (b"Title", b"Author"):
+        m = re.search(rb"/" + key + rb"\s*<([0-9A-Fa-f]+)>", data)
+        raw = bytes.fromhex(m.group(1).decode("ascii")) if m else b""
+        out[key.decode().lower()] = raw.decode("utf-16") if raw else ""
+    return out
+
+
 def make_pdf(path):
     """Minimal one-page PDF with the fixture title in its info dict."""
     content = b"BT /F1 12 Tf 72 720 Td (synthetic) Tj ET"
@@ -123,7 +179,8 @@ def make_pdf(path):
         b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
         b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-        ("<< /Title (%s) /Author (%s) >>" % (TITLE, AUTHOR)).encode("utf-8"),
+        ("<< /Title <%s> /Author <%s> >>"
+         % (pdf_text_hex(TITLE), pdf_text_hex(AUTHOR))).encode("ascii"),
     ]
     out = bytearray(b"%PDF-1.4\n")
     offsets = []
@@ -178,10 +235,20 @@ class DeviceRegressionTest(unittest.TestCase):
     def test_generated_samples_are_readable(self):
         with zipfile.ZipFile(self.epub) as z:
             self.assertEqual(z.read("mimetype"), b"application/epub+zip")
-            opf = z.read("OEBPS/content.opf").decode("utf-8")
-        self.assertIn(ISBN_WITH_ADDITION, opf)
+        # Self-parse: the metadata a reader (Calibre) would extract.
+        meta = read_epub_metadata(self.epub)
+        self.assertEqual(meta["isbn"], ISBN)
+        self.assertEqual(meta["isbn_scheme"], "ISBN")
+        self.assertEqual(meta["title"], TITLE)
+        self.assertEqual(meta["author"], AUTHOR)
+        self.assertEqual(normalize_isbn(meta["isbn"]), ISBN)
+        no_isbn = make_epub(os.path.join(self.tmp.name, "noisbn.epub"),
+                            isbn_text="")
+        self.assertEqual(read_epub_metadata(no_isbn)["isbn"], "")
         with open(self.pdf, "rb") as f:
             self.assertTrue(f.read().startswith(b"%PDF-"))
+        info = read_pdf_info(self.pdf)
+        self.assertEqual(info, {"title": TITLE, "author": AUTHOR})
 
     def test_addition_symbol_isbn_reaches_detail_lookup(self):
         seen = []

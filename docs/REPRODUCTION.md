@@ -57,16 +57,31 @@ Calibre Portable에서 플러그인을 실제로 검증하는 절차입니다.
 
 ## 자동 회귀 시험
 
+전체 검증 명령은 `pytest`입니다.
+
 ```sh
 python -m pytest tests/ -q
-# 또는
-python -m unittest discover -s tests -v
 ```
+
+`python -m unittest discover -s tests`는 unittest 스타일 클래스만
+수집하므로 기존 pytest 스타일 시험(`tests/test_core.py`)이 빠집니다.
+부분 실행으로만 쓰고, 전체 검증으로 대체하지 마세요.
 
 - 합성 EPUB/PDF를 코드로 생성해 ISBN 일치 빈 항목 채움, 기존
   서지·표지 보존, 후보 선택 전 무변경, 부가기호 ISBN,
   국회도서관 `recode/item/name+value` 파싱, 원본 해시 불변을
-  검증합니다.
+  검증합니다. 표본 자체도 파싱해 EPUB의 ISBN·제목·저자와 PDF의
+  한글 제목·저자가 그대로 읽히는지 확인합니다.
+- Calibre 실기 자동화는 선택형 통합 시험이 맡습니다. 설치된
+  플러그인으로 책 추가 → 후보 창 열기 → 표지·DB·원본 해시
+  대조까지 검사하므로, 훅·후보 버튼 연결·표지 저장이 끊기면
+  실패합니다. Calibre 실행 파일이 있는 환경에서만 켜세요
+  (없으면 skip):
+  ```sh
+  CALIBRE_KR_INTEGRATION=1 python -m pytest \
+      tests/test_calibre_integration.py -q
+  # 실행 파일 위치가 PATH에 없으면 CALIBRE_BIN_DIR=/path/to/calibre
+  ```
 - 실 API 시험은 기본 skip입니다. 켜려면 키를 환경변수로만
   전달하세요(저장소에 넣지 마세요):
   ```sh
