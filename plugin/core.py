@@ -21,14 +21,34 @@ from typing import Callable, Iterable, Optional
 
 # ---------------------------------------------------------------- ISBN utils
 def normalize_isbn(raw: Optional[str]) -> Optional[str]:
+    """Extract the one unambiguous ISBN from a raw string.
+
+    Korean books often carry a 5-digit addition symbol (부가기호), e.g.
+    ``979-11-306-4650-3(05100)``; the parenthesised part is not part of
+    the ISBN and must not be merged into the digits.  If several distinct
+    valid ISBNs appear, or none can be confirmed, return None so the
+    caller falls back to candidate review instead of guessing.
+    """
     if not raw:
         return None
-    s = re.sub(r"[^0-9Xx]", "", str(raw)).upper()
-    if len(s) == 13 and s.isdigit() and _isbn13_ok(s):
-        return s
-    if len(s) == 10 and _isbn10_ok(s):
-        return _isbn10_to_13(s)
-    return None
+    text = re.sub(r"\([^)]*\)", " ", str(raw))  # drop 부가기호 etc.
+    found = []
+    # ISBN-13 (optionally followed by a bare 5-digit addition symbol),
+    # else ISBN-10.  Longest alternative first so a 13-digit number is
+    # not also matched as a 10-digit prefix.
+    pat = re.compile(
+        r"(?<!\d)(\d(?:[-\s]?\d){12})(?:[-\s]?\d{5})?(?!\d)"
+        r"|(?<!\d)(\d(?:[-\s]?\d){8}[-\s]?[\dXx])(?![\dXx])")
+    for m in pat.finditer(text):
+        token = re.sub(r"[^0-9Xx]", "", m.group(1) or m.group(2)).upper()
+        isbn13 = None
+        if len(token) == 13 and token.isdigit() and _isbn13_ok(token):
+            isbn13 = token
+        elif len(token) == 10 and _isbn10_ok(token):
+            isbn13 = _isbn10_to_13(token)
+        if isbn13 and isbn13 not in found:
+            found.append(isbn13)
+    return found[0] if len(found) == 1 else None
 
 
 def _isbn13_ok(s: str) -> bool:
@@ -60,10 +80,12 @@ class Candidate:
     isbn13: Optional[str] = None
     form: str = ""              # 판본/자료 형태: 종이책, 전자책, ...
     cover_url: str = ""
+    control_no: str = ""        # 국회도서관 제어번호 (record identity)
 
     def key(self):
         # Print and e-book stay separate candidates even with the same cover.
-        return (self.source, self.isbn13 or "", self.form, self.title)
+        return (self.source, self.isbn13 or "", self.form, self.title,
+                self.control_no)
 
     def to_dict(self):
         return asdict(self)
@@ -125,45 +147,89 @@ def parse_data4library_search(payload: dict) -> list:
 # --------------------------------------------------------------- nanet parsing
 _NANET_TAGS = {
     "title": ("title", "자료명", "서명", "bookname"),
-    "authors": ("author", "저자", "authors"),
-    "publisher": ("publisher", "발행처", "출판사"),
-    "year": ("pubyear", "발행연도", "publication_year", "year"),
+    "authors": ("author", "저자", "저자명", "authors"),
+    "publisher": ("publisher", "발행처", "발행자", "출판사"),
+    "year": ("pubyear", "발행연도", "발행년도", "publication_year", "year"),
     "isbn": ("isbn", "isbn13"),
-    "form": ("form", "자료형태", "매체", "type"),
+    "form": ("form", "자료형태", "자료 형태", "매체", "매체구분", "형태", "type"),
     "cover": ("cover", "표지", "image", "bookImageURL"),
+    "control_no": ("controlno", "제어번호"),
 }
 
 
+def _nanet_candidate(vals: dict) -> Optional[Candidate]:
+    if not vals.get("title"):
+        return None
+    return Candidate(
+        source="nanet",
+        title=_clean(vals.get("title")),
+        authors=_authors(vals.get("authors")),
+        publisher=_clean(vals.get("publisher")),
+        year=_year(vals.get("year")),
+        isbn13=normalize_isbn(vals.get("isbn")),
+        form=_clean(vals.get("form")),
+        cover_url=_clean(vals.get("cover")),
+        control_no=_clean(vals.get("control_no")),
+    )
+
+
 def parse_nanet_xml(text: str) -> list:
-    """국회도서관 자료검색(basic) XML. Tag names vary by record type, so map
-    tolerantly. ISBN here is only for cross-checking title-search results;
-    never query this API by ISBN directly (trial: unrelated results)."""
+    """국회도서관 자료검색(basic) XML.
+
+    Real responses nest fields as ``recode/item/name+value`` pairs
+    (verified on device 2026-12-16: 4/10/10 records returned while a
+    flat-tag parser read 0).  Flat ``item/record`` shapes are still
+    accepted as a fallback.  ISBN here is only for cross-checking
+    title-search results; never query this API by ISBN directly
+    (trial: unrelated results)."""
     try:
         root = ET.fromstring(text)
     except ET.ParseError:
         return []
+
+    def tag(el):
+        return el.tag.rsplit("}", 1)[-1].lower()
+
+    def field_for(name):
+        name = _clean(name).lower()
+        for field_name, aliases in _NANET_TAGS.items():
+            if name in aliases:
+                return field_name
+        return None
+
     out = []
+    recodes = [el for el in root.iter() if tag(el) in ("recode", "record")]
+    for rec in recodes:
+        vals = {}
+        for item in rec.iter():
+            if tag(item) != "item":
+                continue
+            name = value = None
+            for child in item:
+                if tag(child) == "name":
+                    name = child.text
+                elif tag(child) == "value":
+                    value = child.text
+            field_name = field_for(name) if name else None
+            if field_name and value:
+                vals[field_name] = value
+        cand = _nanet_candidate(vals)
+        if cand:
+            out.append(cand)
+    if out:
+        return out
+    # Fallback: flat records with field-named child tags.
     for rec in root.iter():
-        if rec.tag.rsplit("}", 1)[-1].lower() not in ("item", "record", "doc", "result"):
+        if tag(rec) not in ("item", "doc", "result"):
             continue
         vals = {}
         for child in rec:
-            tag = child.tag.rsplit("}", 1)[-1].lower()
-            for field_name, aliases in _NANET_TAGS.items():
-                if tag in aliases and child.text:
-                    vals[field_name] = child.text
-        if not vals.get("title"):
-            continue
-        out.append(Candidate(
-            source="nanet",
-            title=_clean(vals.get("title")),
-            authors=_authors(vals.get("authors")),
-            publisher=_clean(vals.get("publisher")),
-            year=_year(vals.get("year")),
-            isbn13=normalize_isbn(vals.get("isbn")),
-            form=_clean(vals.get("form")),
-            cover_url=_clean(vals.get("cover")),
-        ))
+            field_name = field_for(tag(child))
+            if field_name and child.text:
+                vals[field_name] = child.text
+        cand = _nanet_candidate(vals)
+        if cand:
+            out.append(cand)
     return out
 
 
@@ -172,9 +238,31 @@ def _is_empty(v) -> bool:
     return v is None or v == "" or v == [] or v == 0
 
 
+# Calibre reports an unset author as '알 수 없음'/'Unknown' and an unset
+# pubdate as the undefined date 0101-01-01; both mean "empty" here.
+_UNDEFINED_AUTHORS = {"알 수 없음", "알수없음", "unknown", "미상",
+                      "저자 미상", "저자미상"}
+
+
+def clean_existing(existing: dict) -> dict:
+    """Copy of *existing* with Calibre's undefined placeholders blanked,
+    so they can be filled (ISBN-exact path) and are not searched for."""
+    out = dict(existing)
+    authors = [a for a in (out.get("authors") or [])
+               if _clean(a).lower() not in _UNDEFINED_AUTHORS]
+    out["authors"] = authors
+    year = out.get("year")
+    if year is not None and (not isinstance(year, int) or year <= 101):
+        out["year"] = None
+    if _clean(out.get("title")).lower() in _UNDEFINED_AUTHORS:
+        out["title"] = ""
+    return out
+
+
 def merge_empty(existing: dict, cand: Candidate) -> dict:
     """Return only the updates that fill empty fields. Existing values and
     an existing cover are always preserved."""
+    existing = clean_existing(existing)
     updates = {}
     wanted = {
         "title": cand.title,
@@ -243,6 +331,7 @@ def process_book(existing: dict, *,
                  book_key: str = "") -> Result:
     """existing: {title, authors, publisher, year, isbn, cover}
     Fetchers are injected; any exception => failed, existing untouched."""
+    existing = clean_existing(existing)
     isbn13 = normalize_isbn(existing.get("isbn"))
     fp = fingerprint(isbn13, existing.get("title", ""), existing.get("authors", []))
     if tracker is not None and not tracker.claim(book_key, fp):

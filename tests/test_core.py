@@ -118,3 +118,112 @@ def test_original_file_hash_unchanged():
     after = hashlib.sha256(open(path, "rb").read()).hexdigest()
     os.unlink(path)
     assert before == after
+
+
+# ------------------------------------------------- 0.2.0 device-fix tests
+def test_isbn_addition_symbol():
+    # 부가기호 in parentheses is not part of the ISBN
+    assert normalize_isbn("979-11-306-4650-3(05100)") == "9791130646503"
+    assert normalize_isbn("9791130646503 05100") == "9791130646503"
+    # two distinct valid ISBNs -> ambiguous -> candidate review (None)
+    assert normalize_isbn("9791130646503; 9791190090018") is None
+    # same ISBN repeated is fine
+    assert normalize_isbn("9791130646503 (979-11-306-4650-3)") == "9791130646503"
+    # bad checksum still rejected even with addition symbol
+    assert normalize_isbn("979-11-306-4650-4(05100)") is None
+
+
+def test_addition_symbol_isbn_calls_detail():
+    seen = []
+    def detail(isbn):
+        seen.append(isbn)
+        return [Candidate(source="data4library", title="서사의 위기",
+                          authors=["한병철"], publisher="다산초당",
+                          year=2023, isbn13=isbn)]
+    r = process_book(existing(isbn="979-11-306-4650-3(05100)"),
+                     detail_by_isbn=detail,
+                     search_title_author=lambda t, a: [],
+                     search_nanet_title=lambda t: [])
+    assert seen == ["9791130646503"] and r.status == "applied"
+
+
+def test_undefined_author_and_year_are_empty():
+    # Calibre placeholders: author '알 수 없음', pubdate year 101
+    r = process_book(
+        existing(title="서사의 위기", authors=["알 수 없음"], year=101,
+                 publisher="기존출판", cover=True),
+        detail_by_isbn=lambda i: [Candidate(
+            source="data4library", title="서사의 위기", authors=["한병철"],
+            publisher="다산초당", year=2023, isbn13=ISBN,
+            cover_url="https://example.invalid/c.jpg")],
+        search_title_author=lambda t, a: [],
+        search_nanet_title=lambda t: [])
+    assert r.status == "applied"
+    assert r.updates["authors"] == ["한병철"]
+    assert r.updates["year"] == 2023
+    assert "publisher" not in r.updates      # existing preserved
+    assert "cover_url" not in r.updates      # existing cover preserved
+    # English placeholder too, and real values are not blanked
+    assert merge_empty(existing(authors=["Unknown"], year=None),
+                       Candidate(source="x", authors=["홍길동"], year=2020)
+                       ) == {"authors": ["홍길동"], "year": 2020}
+    assert merge_empty(existing(authors=["실제저자"], year=1999),
+                       Candidate(source="x", authors=["홍길동"], year=2020)
+                       ) == {}
+
+
+NANET_RECODE_XML = """<response><result><total>2</total></result>
+<recode>
+<item><name>제어번호</name><value>MONO12023000000001</value></item>
+<item><name>자료명</name><value>서사의 위기</value></item>
+<item><name>저자명</name><value>한병철 지음</value></item>
+<item><name>발행자</name><value>다산초당</value></item>
+<item><name>발행년도</name><value>2023</value></item>
+<item><name>ISBN</name><value>9791130646503(05100)</value></item>
+<item><name>자료형태</name><value>종이책</value></item>
+</recode>
+<recode>
+<item><name>제어번호</name><value>MONO12023000000002</value></item>
+<item><name>자료명</name><value>서사의 위기</value></item>
+<item><name>저자명</name><value>한병철 지음</value></item>
+<item><name>발행자</name><value>다산초당</value></item>
+<item><name>발행년도</name><value>2023</value></item>
+<item><name>ISBN</name><value>9791130646510</value></item>
+<item><name>자료형태</name><value>전자책</value></item>
+</recode>
+</response>"""
+
+
+def test_nanet_recode_structure():
+    n = parse_nanet_xml(NANET_RECODE_XML)
+    assert len(n) == 2
+    assert n[0].title == "서사의 위기" and n[0].publisher == "다산초당"
+    assert n[0].year == 2023 and n[0].isbn13 == "9791130646503"
+    assert n[0].control_no == "MONO12023000000001"
+    # print vs e-book stay separate candidates
+    assert [c.form for c in n] == ["종이책", "전자책"]
+    assert n[0].key() != n[1].key()
+
+
+def test_single_plugin_class_registration():
+    """Calibre's ZIP loader registers only the first Plugin subclass in
+    __init__.py, so hook + menu must be one class inheriting both
+    InterfaceActionBase and FileTypePlugin, with actual_plugin set."""
+    import ast
+    src = open(os.path.join(os.path.dirname(__file__), "..", "plugin",
+                            "__init__.py"), encoding="utf-8").read()
+    tree = ast.parse(src)
+    classes = [n for n in tree.body if isinstance(n, ast.ClassDef)]
+    assert len(classes) == 1, [c.name for c in classes]
+    bases = {b.id for b in classes[0].bases if isinstance(b, ast.Name)}
+    assert bases == {"InterfaceActionBase", "FileTypePlugin"}
+    attrs = {}
+    for stmt in classes[0].body:
+        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant):
+            attrs[stmt.targets[0].id] = stmt.value.value
+    assert attrs["actual_plugin"].endswith("ui:KrMetadataReview")
+    assert attrs["on_postimport"] is True
+    ui = open(os.path.join(os.path.dirname(__file__), "..", "plugin",
+                           "ui.py"), encoding="utf-8").read()
+    assert "KR 서지 후보 검토" in ui          # menu action text
+    assert "KrMetadataHook" not in src + ui   # old split classes gone

@@ -14,7 +14,7 @@ from calibre_plugins.calibre_kr_metadata.core import Candidate, merge_empty
 
 
 class KrMetadataReview(InterfaceAction):
-    name = "KR Metadata 후보 검토"
+    name = "KR Metadata (국내 서지 자동 조회)"
     action_spec = ("KR 서지 후보 검토", None,
                    "ISBN 없는 책의 후보를 검토해 선택 적용", None)
 
@@ -32,7 +32,8 @@ class KrMetadataReview(InterfaceAction):
                 label = (f"[{c['source']}] {c['title']} / "
                          f"{', '.join(c['authors'])} / {c['publisher']} / "
                          f"{c['year'] or ''} / ISBN {c['isbn13'] or '-'} / "
-                         f"{c['form'] or '형태 미상'}")
+                         f"{c['form'] or '형태 미상'} / "
+                         f"제어번호 {c.get('control_no') or '-'}")
                 item = QListWidgetItem(label)
                 self.list.addItem(item)
                 self.rows.append((book_id, c))
@@ -62,16 +63,11 @@ class KrMetadataReview(InterfaceAction):
         book_id, c = self.rows[row]
         api = self.gui.current_db.new_api
         mi = api.get_metadata(book_id)
-        existing = {
-            "title": mi.title or "", "authors": list(mi.authors or []),
-            "publisher": mi.publisher or "",
-            "year": mi.pubdate.year if mi.pubdate else None,
-            "isbn": (mi.identifiers or {}).get("isbn", ""),
-            "cover": bool(api.cover(book_id, as_path=False)),
-        }
+        from calibre_plugins.calibre_kr_metadata import (
+            KrMetadataPlugin, existing_from_metadata)
+        existing = existing_from_metadata(api, book_id, mi)
         updates = merge_empty(existing, Candidate(**c))
         if updates:
-            from calibre_plugins.calibre_kr_metadata import KrMetadataHook
-            KrMetadataHook()._apply(api, book_id, mi, updates)
+            KrMetadataPlugin(None)._apply(api, book_id, mi, updates)
         pending.clear(book_id)
         dlg.accept()
