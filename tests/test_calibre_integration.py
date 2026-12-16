@@ -17,23 +17,40 @@ Runs only when explicitly enabled and Calibre binaries are present:
 No network and no real API keys: the driver replaces the API client
 with a recorded-shape fake inside the Calibre process.
 """
-import base64
+import ast
 import hashlib
 import importlib.util
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
 
-# 1x1 transparent PNG, used as the synthetic cover image.
-COVER_PNG = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=")
+def make_png(width=8, height=8, rgb=(200, 30, 30)):
+    """Minimal valid truecolor PNG, built chunk by chunk.
+
+    A hand-copied base64 1x1 PNG previously shipped with a corrupt
+    IDAT (bad CRC / zlib check), which Calibre rejected as a cover.
+    Generating the bytes keeps every chunk CRC correct by
+    construction; the offline test below also validates them.
+    """
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+COVER_PNG = make_png()
 
 
 def _load_samples_module():
@@ -118,19 +135,62 @@ class CalibreIntegrationTest(unittest.TestCase):
                 self.assertEqual(sha256(path), digest, path)
 
 
-class IntegrationDriverSourceTest(unittest.TestCase):
-    """Offline guard: the driver must stay syntactically valid and keep
-    asserting the wiring whose removal the offline tests cannot see."""
+class SyntheticCoverPngTest(unittest.TestCase):
+    """The synthetic cover must be a structurally valid PNG: correct
+    signature, chunk CRCs, and a decompressible IDAT scanline block.
+    Calibre 9.20 rejected the previous hand-copied bytes."""
 
-    def test_driver_compiles_and_asserts_wiring(self):
+    def test_cover_png_is_valid(self):
+        data = COVER_PNG
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        pos, idat, ihdr = 8, b"", None
+        while pos < len(data):
+            (length,) = struct.unpack(">I", data[pos:pos + 4])
+            tag = data[pos + 4:pos + 8]
+            body = data[pos + 8:pos + 8 + length]
+            (crc,) = struct.unpack(
+                ">I", data[pos + 8 + length:pos + 12 + length])
+            self.assertEqual(crc, zlib.crc32(tag + body) & 0xFFFFFFFF,
+                             tag)
+            if tag == b"IHDR":
+                ihdr = struct.unpack(">IIBBBBB", body)
+            elif tag == b"IDAT":
+                idat += body
+            pos += 12 + length
+        self.assertEqual(pos, len(data))
+        width, height, depth, color_type = ihdr[:4]
+        self.assertEqual((depth, color_type), (8, 2))
+        raw = zlib.decompress(idat)  # raises on corrupt data
+        self.assertEqual(len(raw), height * (1 + width * 3))
+
+
+class IntegrationDriverSourceTest(unittest.TestCase):
+    """Offline guard: the driver must stay syntactically valid, check
+    the wiring whose removal the offline tests cannot see, and do so
+    through the real add/toolbar paths with checks that survive
+    python -O (Portable calibre-debug strips assert)."""
+
+    def test_driver_compiles_and_checks_wiring(self):
         path = os.path.join(HERE, "integration_driver.py")
         source = open(path, encoding="utf-8").read()
-        compile(source, path, "exec")
+        tree = compile(source, path, "exec", ast.PyCF_ONLY_AST)
+        # No bare assert anywhere: -O would silently drop the check.
+        asserts = [n for n in ast.walk(tree) if isinstance(n, ast.Assert)]
+        self.assertEqual(asserts, [],
+                         "driver must use check(), not assert (-O strips it)")
         for needle in ("find_plugin", "isinstance(plugin, FileTypePlugin)",
                        "isinstance(plugin, InterfaceActionBase)",
-                       "plugin.postadd", "review.genesis()",
-                       "review.show_dialog()", "api.cover("):
+                       "run_hooks=True", "load_actual_plugin",
+                       "do_genesis()", "widgetForAction",
+                       "button.click()", "api.cover(",
+                       'os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")'):
             self.assertIn(needle, source)
+        # The hook and dialog must be reached through Calibre/the
+        # toolbar, never by calling them directly from the driver.
+        for forbidden in ("plugin.postadd(", "plugin.postimport(",
+                          "review.show_dialog(", "review.genesis(",
+                          "object.__new__"):
+            self.assertNotIn(forbidden, source)
 
 
 if __name__ == "__main__":

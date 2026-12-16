@@ -21,7 +21,7 @@ class KrMetadataReview(InterfaceAction):
     def genesis(self):
         self.qaction.triggered.connect(self.show_dialog)
 
-    def show_dialog(self):
+    def show_dialog(self, *args):  # QAction.triggered passes `checked`
         dlg = QDialog(self.gui)
         dlg.setWindowTitle("KR 서지 후보 검토")
         layout = QVBoxLayout(dlg)

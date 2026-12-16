@@ -73,10 +73,14 @@ python -m pytest tests/ -q
   검증합니다. 표본 자체도 파싱해 EPUB의 ISBN·제목·저자와 PDF의
   한글 제목·저자가 그대로 읽히는지 확인합니다.
 - Calibre 실기 자동화는 선택형 통합 시험이 맡습니다. 설치된
-  플러그인으로 책 추가 → 후보 창 열기 → 표지·DB·원본 해시
-  대조까지 검사하므로, 훅·후보 버튼 연결·표지 저장이 끊기면
-  실패합니다. Calibre 실행 파일이 있는 환경에서만 켜세요
-  (없으면 skip):
+  플러그인으로 실제 책 추가(`add_books(run_hooks=True)`, 훅 직접
+  호출 없음) → 도구 모음 버튼 클릭 → 후보 창 열기 → 적용 버튼
+  클릭 → 표지·DB·원본 해시 대조까지 검사하므로, 훅·후보 버튼
+  연결·표지 저장이 끊기면 실패합니다. 드라이버의 검사는
+  `assert`가 아니라 명시적 `check()`라서, 최적화 모드로 도는
+  Portable `calibre-debug`에서도 그대로 판정됩니다. 후보 창은
+  오프스크린 Qt(`QT_QPA_PLATFORM=offscreen`)로 엽니다.
+  Calibre 실행 파일이 있는 환경에서만 켜세요 (없으면 skip):
   ```sh
   CALIBRE_KR_INTEGRATION=1 python -m pytest \
       tests/test_calibre_integration.py -q
